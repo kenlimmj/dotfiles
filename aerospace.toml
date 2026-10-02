@@ -41,12 +41,17 @@ default-root-container-layout = 'tiles'
 #               tall monitor (anything higher than wide) gets vertical orientation
 default-root-container-orientation = 'auto'
 
-# Mouse follows focus when focused monitor changes
-# Drop it from your config, if you don't like this behavior
+# Mouse follows focus when focused monitor changes, and auto-heal monitor layout if replug spawned workspace 7
 # See https://nikitabobko.github.io/AeroSpace/guide#on-focus-changed-callbacks
 # See https://nikitabobko.github.io/AeroSpace/commands#move-mouse
-# Fallback value (if you omit the key): on-focused-monitor-changed = []
-on-focused-monitor-changed = ['move-mouse monitor-lazy-center']
+on-focused-monitor-changed = [
+  'move-mouse monitor-lazy-center',
+  'exec-and-forget if aerospace list-workspaces --monitor all --visible | grep -qE "^([7-9]|[A-Z])$" && [ "$(aerospace list-monitors --count)" -gt 1 ]; then aerospace move-workspace-to-monitor --workspace 1 secondary && aerospace move-workspace-to-monitor --workspace 2 secondary && aerospace move-workspace-to-monitor --workspace 3 main && aerospace move-workspace-to-monitor --workspace 4 main && aerospace move-workspace-to-monitor --workspace 5 secondary && aerospace move-workspace-to-monitor --workspace 6 secondary && aerospace workspace 1 && aerospace workspace 3; fi',
+]
+
+on-focus-changed = [
+  'exec-and-forget if aerospace list-workspaces --monitor all --visible | grep -qE "^([7-9]|[A-Z])$" && [ "$(aerospace list-monitors --count)" -gt 1 ]; then aerospace move-workspace-to-monitor --workspace 1 secondary && aerospace move-workspace-to-monitor --workspace 2 secondary && aerospace move-workspace-to-monitor --workspace 3 main && aerospace move-workspace-to-monitor --workspace 4 main && aerospace move-workspace-to-monitor --workspace 5 secondary && aerospace move-workspace-to-monitor --workspace 6 secondary && aerospace workspace 1 && aerospace workspace 3; fi',
+]
 
 # You can effectively turn off macOS "Hide application" (cmd-h) feature by toggling this flag
 # Useful if you don't use this macOS feature, but accidentally hit cmd-h or cmd-alt-h key
