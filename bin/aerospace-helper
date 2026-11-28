@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""AeroSpace helper: event logger, stray-workspace monitor auto-healer, and Workspace 3 layout manager."""
+
+import argparse
+import datetime
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+AEROSPACE_BIN = shutil.which("aerospace") or "/opt/homebrew/bin/aerospace"
+LOG_PATH = Path.home() / "Library" / "Logs" / "aerospace-events.jsonl"
+PID_PATH = Path("/tmp/aerospace-helper-watch.pid")
+MAX_LOG_BYTES = 5 * 1024 * 1024  # 5 MB
+STRAY_WS_RE = re.compile(r"^([7-9]|[A-Z])$")
+ITERM_BUNDLE_ID = "com.googlecode.iterm2"
+ITERM_WIDTH_PT = "915"  # ~100 columns in macOS points
+
+
+def run_aero(*args: str, check: bool = False) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [AEROSPACE_BIN, *args],
+        capture_output=True,
+        text=True,
+        check=check,
+    )
+
+
+def rotate_log_if_needed() -> None:
+    try:
+        if LOG_PATH.exists() and LOG_PATH.stat().st_size >= MAX_LOG_BYTES:
+            rotated = LOG_PATH.with_suffix(".jsonl.1")
+            if rotated.exists():
+                rotated.unlink()
+            LOG_PATH.rename(rotated)
+    except OSError:
+        pass
+
+
+def log_event(record: dict) -> None:
+    try:
+        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        rotate_log_if_needed()
+        payload = {
+            "ts": datetime.datetime.now().astimezone().isoformat(timespec="milliseconds"),
+            **record,
+        }
+        with LOG_PATH.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, separators=(",", ":")) + "\n")
+    except OSError:
+        pass
+
+
+def list_workspaces() -> list[str]:
+    res = run_aero("list-workspaces", "--monitor", "all")
+    if res.returncode != 0:
+        return []
+    return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+
+
+def list_windows(workspace: str | None = None, bundle_id: str | None = None) -> list[dict]:
+    args = ["list-windows"]
+    if workspace:
+        args += ["--workspace", workspace]
+    else:
+        args += ["--monitor", "all"]
+    if bundle_id:
+        args += ["--app-bundle-id", bundle_id]
+    args += ["--format", "%{window-id}\t%{workspace}\t%{app-bundle-id}\t%{app-name}"]
+    res = run_aero(*args)
+    if res.returncode != 0:
+        return []
+    windows = []
+    for line in res.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 4:
+            windows.append(
+                {
+                    "id": parts[0].strip(),
+                    "workspace": parts[1].strip(),
+                    "bundleId": parts[2].strip(),
+                    "appName": parts[3].strip(),
+                }
+            )
+    return windows
+
+
+def monitor_count() -> int:
+    res = run_aero("list-monitors", "--count")
+    try:
+        return int(res.stdout.strip())
+    except ValueError:
+        return 1
+
+
+def heal_monitors_and_stray_workspaces(trigger: str = "manual") -> bool:
+    workspaces = list_workspaces()
+    stray = [ws for ws in workspaces if STRAY_WS_RE.match(ws)]
+    if not stray:
+        return False
+
+    rescued = []
+    for ws in stray:
+        for win in list_windows(workspace=ws):
+            wid = win["id"]
+            # First try app-specific on-window-detected routing rules.
+            run_aero("run-callback", "--window-id", wid, "on-window-detected")
+            # Check if the window is still on a stray workspace; if so, move it to workspace 2.
+            remaining = [w for w in list_windows(workspace=ws) if w["id"] == wid]
+            if remaining:
+                run_aero("move-node-to-workspace", "--window-id", wid, "2")
+                target_ws = "2"
+            else:
+                target_ws = "routed"
+            rescued.append(
+                {
+                    "windowId": wid,
+                    "appName": win["appName"],
+                    "from": ws,
+                    "to": target_ws,
+                }
+            )
+
+    monitors = monitor_count()
+    if monitors > 1:
+        for ws, target in (
+            ("1", "secondary"),
+            ("2", "secondary"),
+            ("3", "main"),
+            ("4", "main"),
+            ("5", "secondary"),
+            ("6", "secondary"),
+        ):
+            run_aero("move-workspace-to-monitor", "--workspace", ws, target)
+        run_aero("workspace", "1")
+        run_aero("workspace", "3")
+
+    log_event(
+        {
+            "_event": "auto-heal",
+            "trigger": trigger,
+            "monitors": monitors,
+            "strayWorkspaces": stray,
+            "rescuedWindows": rescued,
+        }
+    )
+    return True
+
+
+def layout_ws3(left_bundle: str | None = None, delay: float = 0.2) -> None:
+    if delay > 0:
+        time.sleep(delay)
+
+    ws3_windows = list_windows(workspace="3")
+    if len(ws3_windows) < 2:
+        return
+
+    moved_left = []
+    if left_bundle:
+        for win in ws3_windows:
+            if win["bundleId"] == left_bundle:
+                for _ in range(len(ws3_windows)):
+                    run_aero("move", "--window-id", win["id"], "left")
+                moved_left.append(win["id"])
+
+    resized_iterm = []
+    for win in ws3_windows:
+        if win["bundleId"] == ITERM_BUNDLE_ID:
+            for _ in range(len(ws3_windows)):
+                run_aero("move", "--window-id", win["id"], "right")
+            run_aero("resize", "--window-id", win["id"], "width", ITERM_WIDTH_PT)
+            resized_iterm.append(win["id"])
+
+    log_event(
+        {
+            "_event": "layout-ws3",
+            "windowCount": len(ws3_windows),
+            "movedLeft": moved_left,
+            "resizedRightIterm": resized_iterm,
+            "widthPt": int(ITERM_WIDTH_PT),
+        }
+    )
+
+
+def acquire_watch_pid() -> bool:
+    if PID_PATH.exists():
+        try:
+            old_pid = int(PID_PATH.read_text().strip())
+            if old_pid != os.getpid():
+                os.kill(old_pid, 0)
+                return False  # Already running
+        except (ValueError, ProcessLookupError, PermissionError, OSError):
+            pass
+    PID_PATH.write_text(str(os.getpid()))
+    return True
+
+
+def watch_events() -> None:
+    if not acquire_watch_pid():
+        return
+
+    def handle_term(_signum, _frame):
+        try:
+            if PID_PATH.exists() and PID_PATH.read_text().strip() == str(os.getpid()):
+                PID_PATH.unlink()
+        except OSError:
+            pass
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, handle_term)
+    signal.signal(signal.SIGINT, handle_term)
+
+    log_event({"_event": "watcher-started", "pid": os.getpid()})
+    last_heal = 0.0
+
+    while True:
+        proc = subprocess.Popen(
+            [AEROSPACE_BIN, "subscribe", "--all", "--no-send-initial"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+        )
+        assert proc.stdout is not None
+        for raw in proc.stdout:
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            log_event(ev)
+
+            ev_type = ev.get("_event", "")
+            ws = str(ev.get("workspace", ""))
+            now = time.monotonic()
+            # Trigger heal immediately if a stray workspace is mentioned, or check on monitor/workspace switch (debounced).
+            if STRAY_WS_RE.match(ws) or (
+                ev_type in ("focused-monitor-changed", "focused-workspace-changed", "window-detected")
+                and (now - last_heal) >= 1.5
+            ):
+                if heal_monitors_and_stray_workspaces(trigger=ev_type):
+                    last_heal = time.monotonic()
+
+        proc.wait()
+        log_event({"_event": "watcher-reconnecting", "returncode": proc.returncode})
+        time.sleep(2.0)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="AeroSpace helper")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("watch", help="Subscribe to AeroSpace events, log them, and auto-heal stray workspaces")
+    sub.add_parser("heal", help="Rescue windows on stray workspaces (7-9, A-Z) and restore monitor mapping")
+
+    ws3_p = sub.add_parser("layout-ws3", help="Keep iTerm2 on right (100-col) and optional bundle on left on Workspace 3")
+    ws3_p.add_argument("--left-bundle", default=None, help="Bundle ID to force to the left on Workspace 3")
+    ws3_p.add_argument("--delay", type=float, default=0.2, help="Delay before layout pass (seconds)")
+
+    args = parser.parse_args()
+    if args.cmd == "watch":
+        watch_events()
+    elif args.cmd == "heal":
+        heal_monitors_and_stray_workspaces(trigger="manual")
+    elif args.cmd == "layout-ws3":
+        layout_ws3(left_bundle=args.left_bundle, delay=args.delay)
+
+
+if __name__ == "__main__":
+    main()

@@ -7,6 +7,7 @@ config-version = 2
 # Available commands : https://nikitabobko.github.io/AeroSpace/commands
 after-startup-command = [
   'exec-and-forget borders active_color=0xffe1e3e4 inactive_color=0xff494d64 width=5.0',
+  'exec-and-forget "$HOME/.local/bin/aerospace-helper" watch',
   'move-workspace-to-monitor --workspace 1 secondary',
   'move-workspace-to-monitor --workspace 2 secondary',
   'move-workspace-to-monitor --workspace 3 main',
@@ -41,17 +42,11 @@ default-root-container-layout = 'tiles'
 #               tall monitor (anything higher than wide) gets vertical orientation
 default-root-container-orientation = 'auto'
 
-# Mouse follows focus when focused monitor changes, and auto-heal monitor layout if replug spawned workspace 7
+# Mouse follows focus when focused monitor changes
+# (Stray-workspace auto-heal & event logging are handled by aerospace-helper watch)
 # See https://nikitabobko.github.io/AeroSpace/guide#on-focus-changed-callbacks
 # See https://nikitabobko.github.io/AeroSpace/commands#move-mouse
-on-focused-monitor-changed = [
-  'move-mouse monitor-lazy-center',
-  'exec-and-forget if aerospace list-workspaces --monitor all --visible | grep -qE "^([7-9]|[A-Z])$" && [ "$(aerospace list-monitors --count)" -gt 1 ]; then aerospace move-workspace-to-monitor --workspace 1 secondary && aerospace move-workspace-to-monitor --workspace 2 secondary && aerospace move-workspace-to-monitor --workspace 3 main && aerospace move-workspace-to-monitor --workspace 4 main && aerospace move-workspace-to-monitor --workspace 5 secondary && aerospace move-workspace-to-monitor --workspace 6 secondary && aerospace workspace 1 && aerospace workspace 3; fi',
-]
-
-on-focus-changed = [
-  'exec-and-forget if aerospace list-workspaces --monitor all --visible | grep -qE "^([7-9]|[A-Z])$" && [ "$(aerospace list-monitors --count)" -gt 1 ]; then aerospace move-workspace-to-monitor --workspace 1 secondary && aerospace move-workspace-to-monitor --workspace 2 secondary && aerospace move-workspace-to-monitor --workspace 3 main && aerospace move-workspace-to-monitor --workspace 4 main && aerospace move-workspace-to-monitor --workspace 5 secondary && aerospace move-workspace-to-monitor --workspace 6 secondary && aerospace workspace 1 && aerospace workspace 3; fi',
-]
+on-focused-monitor-changed = ['move-mouse monitor-lazy-center']
 
 # You can effectively turn off macOS "Hide application" (cmd-h) feature by toggling this flag
 # Useful if you don't use this macOS feature, but accidentally hit cmd-h or cmd-alt-h key
@@ -191,7 +186,7 @@ gaps.outer.right =      8
     if = 'test %{app-bundle-id} = com.googlecode.iterm2'
     run = [
         'move-node-to-workspace 3',
-        'exec-and-forget sleep 0.2 && for wid in $(aerospace list-windows --workspace 3 --app-bundle-id com.googlecode.iterm2 --format "%{window-id}"); do aerospace resize --window-id "$wid" width 915; done',
+        'exec-and-forget "$HOME/.local/bin/aerospace-helper" layout-ws3',
     ]
 
 [[on-window-detected]]
@@ -199,5 +194,9 @@ gaps.outer.right =      8
     run = 'move-node-to-workspace 1'
 
 [[on-window-detected]]
-    if = 'test %{app-bundle-id} = org.google.Chromium || test %{app-bundle-id} = org.chromium.Chromium'
+    if = 'test %{app-bundle-id} = org.google.Chromium || test %{app-bundle-id} = org.chromium.Chromium || test %{app-bundle-id} = io.ungoogled-software.ungoogled-chromium'
     run = 'move-node-to-workspace 4'
+
+[[on-window-detected]]
+    if = 'test %{app-bundle-id} = com.figma.Desktop'
+    run = 'move-node-to-workspace 5'
