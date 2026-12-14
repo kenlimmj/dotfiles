@@ -3,6 +3,7 @@
 
 import argparse
 import datetime
+import fcntl
 import json
 import os
 import re
@@ -16,6 +17,8 @@ from pathlib import Path
 AEROSPACE_BIN = shutil.which("aerospace") or "/opt/homebrew/bin/aerospace"
 LOG_PATH = Path.home() / "Library" / "Logs" / "aerospace-events.jsonl"
 PID_PATH = Path("/tmp/aerospace-helper-watch.pid")
+LOCK_PATH = Path("/tmp/aerospace-helper-watch.lock")
+_LOCK_FH = None
 MAX_LOG_BYTES = 5 * 1024 * 1024  # 5 MB
 STRAY_WS_RE = re.compile(r"^([7-9]|[A-Z])$")
 ITERM_BUNDLE_ID = "com.googlecode.iterm2"
@@ -188,15 +191,19 @@ def layout_ws3(left_bundle: str | None = None, delay: float = 0.2) -> None:
 
 
 def acquire_watch_pid() -> bool:
-    if PID_PATH.exists():
-        try:
-            old_pid = int(PID_PATH.read_text().strip())
-            if old_pid != os.getpid():
-                os.kill(old_pid, 0)
-                return False  # Already running
-        except (ValueError, ProcessLookupError, PermissionError, OSError):
-            pass
-    PID_PATH.write_text(str(os.getpid()))
+    global _LOCK_FH
+    try:
+        fh = LOCK_PATH.open("w", encoding="utf-8")
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    _LOCK_FH = fh
+    fh.write(f"{os.getpid()}\n")
+    fh.flush()
+    try:
+        PID_PATH.write_text(str(os.getpid()))
+    except OSError:
+        pass
     return True
 
 

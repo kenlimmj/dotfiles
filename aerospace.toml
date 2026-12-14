@@ -190,7 +190,7 @@ gaps.outer.right =      [{ monitor."built-in" = 4 }, 8]
 
 [[on-window-detected]]
     if = 'test %{app-bundle-id} = org.google.Chromium || test %{app-bundle-id} = org.chromium.Chromium || test %{app-bundle-id} = io.ungoogled-software.ungoogled-chromium'
-    run = 'move-node-to-workspace 4'
+    run = 'move-node-to-workspace 2'
 
 [[on-window-detected]]
     if = 'test %{app-bundle-id} = com.figma.Desktop'
