@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AeroSpace helper: enriched telemetry logger, stray-workspace auto-healer, Workspace 3 layout, and stats."""
+"""AeroSpace helper: enriched telemetry, popup-safe FFM launcher, display profiles, fractal auto-BSP, auto-healer, and advisor."""
 
 import argparse
 from collections import Counter
@@ -17,6 +17,8 @@ import sys
 import time
 
 AEROSPACE_BIN = shutil.which("aerospace") or "/opt/homebrew/bin/aerospace"
+FFM_BIN = Path.home() / ".local" / "bin" / "aerospace-ffm"
+FFM_SRC = Path.home() / "dotfiles" / "bin" / "aerospace-ffm.swift"
 STATE_DIR = Path.home() / ".local" / "state" / "aerospace"
 LOG_PATH = STATE_DIR / "events.jsonl"
 LEGACY_LOG_PATH = Path.home() / "Library" / "Logs" / "aerospace-events.jsonl"
@@ -27,7 +29,10 @@ MAX_ARCHIVES = 6  # keep events.jsonl.1.gz .. events.jsonl.6.gz
 STRAY_WS_RE = re.compile(r"^([7-9]|[A-Z])$")
 ITERM_BUNDLE_ID = "com.googlecode.iterm2"
 ITERM_WIDTH_PT = "915"  # ~100 columns in macOS points
+DESK_MIN_WIDTH_PT = 2000
 BINDING_ATTRIBUTION_WINDOW_SEC = 0.5
+STALE_MONITOR_HEAL_COOLDOWN_SEC = 90.0
+STARTUP_GRACE_SEC = 3.0
 _LOCK_FH = None
 
 
@@ -42,7 +47,6 @@ def run_aero(*args: str, check: bool = False) -> subprocess.CompletedProcess:
 
 def ensure_log_path() -> None:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    # One-time migration from legacy ~/Library/Logs/aerospace-events.jsonl
     if LEGACY_LOG_PATH.exists() and not LEGACY_LOG_PATH.is_symlink():
         try:
             if not LOG_PATH.exists():
@@ -92,6 +96,52 @@ def log_event(record: dict) -> None:
             fh.write(json.dumps(payload, separators=(",", ":")) + "\n")
     except OSError:
         pass
+
+
+def ensure_ffm_binary() -> bool:
+    if FFM_BIN.exists() and os.access(FFM_BIN, os.X_OK):
+        return True
+    if FFM_SRC.exists() and shutil.which("swiftc"):
+        try:
+            FFM_BIN.parent.mkdir(parents=True, exist_ok=True)
+            res = subprocess.run(
+                ["swiftc", "-O", str(FFM_SRC), "-o", str(FFM_BIN)],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            return res.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+    return False
+
+
+def get_displays() -> list[dict]:
+    if ensure_ffm_binary():
+        try:
+            res = subprocess.run(
+                [str(FFM_BIN), "--displays"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                return json.loads(res.stdout)
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+            pass
+    return []
+
+
+def get_display_profile() -> tuple[str, int]:
+    displays = get_displays()
+    if displays:
+        main = next((d for d in displays if d.get("isMain")), displays[0])
+        width = int(main.get("width", 0))
+        return ("desk" if width >= DESK_MIN_WIDTH_PT else "laptop", width)
+    monitors = list_monitors()
+    if len(monitors) == 1 and "built-in" in monitors[0]["name"].lower():
+        return ("laptop", 1728)
+    return ("desk", 2560)
 
 
 def list_monitors() -> list[dict]:
@@ -157,20 +207,24 @@ def list_windows(workspace: str | None = None, bundle_id: str | None = None) -> 
         args += ["--monitor", "all"]
     if bundle_id:
         args += ["--app-bundle-id", bundle_id]
-    args += ["--format", "%{window-id}\t%{workspace}\t%{app-bundle-id}\t%{app-name}"]
+    args += [
+        "--format",
+        "%{window-id}\t%{workspace}\t%{app-bundle-id}\t%{app-name}\t%{window-layout}",
+    ]
     res = run_aero(*args)
     if res.returncode != 0:
         return []
     windows = []
     for line in res.stdout.splitlines():
         parts = line.split("\t")
-        if len(parts) >= 4:
+        if len(parts) >= 5:
             windows.append(
                 {
                     "id": parts[0].strip(),
                     "workspace": parts[1].strip(),
                     "bundleId": parts[2].strip(),
                     "appName": parts[3].strip(),
+                    "layout": parts[4].strip(),
                 }
             )
     return windows
@@ -189,9 +243,12 @@ def capture_display_snapshot(reason: str) -> dict:
     workspaces = list_workspaces_detailed()
     live_names = {m["name"] for m in monitors}
     stale = sorted({w["monitorName"] for w in workspaces if w["monitorName"] not in live_names})
+    profile, main_width = get_display_profile()
     snapshot = {
         "_event": "display-snapshot",
         "reason": reason,
+        "profile": profile,
+        "mainWidth": main_width,
         "monitorCount": len(monitors),
         "monitors": monitors,
         "workspaces": [
@@ -206,6 +263,25 @@ def capture_display_snapshot(reason: str) -> dict:
     }
     log_event(snapshot)
     return snapshot
+
+
+def apply_display_profile(profile: str, main_width: int, left_bundle: str | None = None) -> None:
+    ws3_windows = list_windows(workspace="3")
+    if profile == "laptop":
+        if ws3_windows:
+            run_aero("layout", "--workspace", "3", "--root", "accordion")
+    else:
+        if ws3_windows:
+            run_aero("layout", "--workspace", "3", "--root", "tiles", "horizontal")
+            layout_ws3(left_bundle=left_bundle, delay=0.1)
+    log_event(
+        {
+            "_event": "display-profile",
+            "profile": profile,
+            "mainWidth": main_width,
+            "ws3Windows": len(ws3_windows),
+        }
+    )
 
 
 def heal_monitors_and_stray_workspaces(trigger: str = "manual") -> bool:
@@ -247,7 +323,7 @@ def heal_monitors_and_stray_workspaces(trigger: str = "manual") -> bool:
         ):
             run_aero("move-workspace-to-monitor", "--workspace", ws, target)
         run_aero("workspace", "1")
-        run_aero("workspace", "3")
+        run_aero("workspace", "4")
 
     log_event(
         {
@@ -265,14 +341,36 @@ def layout_ws3(left_bundle: str | None = None, delay: float = 0.2) -> None:
     if delay > 0:
         time.sleep(delay)
 
+    profile, main_width = get_display_profile()
     ws3_windows = list_windows(workspace="3")
     if len(ws3_windows) < 2:
         return
 
+    if profile == "laptop":
+        run_aero("layout", "--workspace", "3", "--root", "accordion")
+        log_event(
+            {
+                "_event": "layout-ws3",
+                "profile": "laptop",
+                "mainWidth": main_width,
+                "mode": "accordion",
+                "windowCount": len(ws3_windows),
+            }
+        )
+        return
+
+    run_aero("layout", "--workspace", "3", "--root", "tiles", "horizontal")
     moved_left = []
     if left_bundle:
         for win in ws3_windows:
             if win["bundleId"] == left_bundle:
+                for _ in range(len(ws3_windows)):
+                    run_aero("move", "--window-id", win["id"], "left")
+                moved_left.append(win["id"])
+    else:
+        # Move any non-iTerm2 window left so iTerm2 always sits on the right.
+        for win in ws3_windows:
+            if win["bundleId"] != ITERM_BUNDLE_ID:
                 for _ in range(len(ws3_windows)):
                     run_aero("move", "--window-id", win["id"], "left")
                 moved_left.append(win["id"])
@@ -288,12 +386,64 @@ def layout_ws3(left_bundle: str | None = None, delay: float = 0.2) -> None:
     log_event(
         {
             "_event": "layout-ws3",
+            "profile": "desk",
+            "mainWidth": main_width,
             "windowCount": len(ws3_windows),
             "movedLeft": moved_left,
             "resizedRightIterm": resized_iterm,
             "widthPt": int(ITERM_WIDTH_PT),
         }
     )
+
+
+def rebalance_current_workspace(left_bundle: str | None = None) -> None:
+    res = run_aero("list-workspaces", "--focused")
+    focused_ws = res.stdout.strip()
+    if focused_ws == "3":
+        layout_ws3(left_bundle=left_bundle, delay=0.0)
+        return
+    run_aero("balance-sizes")
+    log_event({"_event": "rebalance", "workspace": focused_ws})
+
+
+def maybe_fractal_join(wid: str) -> None:
+    """Create a pseudo-fractal / BSP alternating split when a 3rd+ tiled window opens on non-ws3 workspaces."""
+    time.sleep(0.2)
+    all_wins = list_windows()
+    target = next((w for w in all_wins if w["id"] == wid), None)
+    if not target:
+        return
+    ws = target["workspace"]
+    if ws == "3" or STRAY_WS_RE.match(ws):
+        return
+    layout = target["layout"]
+    if layout not in ("h_tiles", "v_tiles"):
+        return
+
+    tiled_on_ws = [w for w in all_wins if w["workspace"] == ws and w["layout"] in ("h_tiles", "v_tiles")]
+    if len(tiled_on_ws) < 3:
+        return
+
+    # With enable-normalization-opposite-orientation-for-nested-containers = true,
+    # joining with an adjacent sibling wraps the pair into an opposite-orientation container.
+    directions = ("left", "right") if layout == "h_tiles" else ("up", "down")
+    chosen = None
+    for direction in directions:
+        res = run_aero("join-with", "--window-id", wid, direction)
+        if res.returncode == 0:
+            chosen = direction
+            break
+    if chosen:
+        log_event(
+            {
+                "_event": "fractal-join",
+                "windowId": wid,
+                "workspace": ws,
+                "prevLayout": layout,
+                "direction": chosen,
+                "tiledCount": len(tiled_on_ws),
+            }
+        )
 
 
 def acquire_watch_pid() -> bool:
@@ -323,6 +473,9 @@ class TelemetryState:
         self.last_binding_ts: float = 0.0
         self.last_binding: str | None = None
         self.last_monitor_sig: tuple = ()
+        self.last_profile: str | None = None
+        self.last_stale_heal_ts: float = 0.0
+        self.started_at: float = time.monotonic()
         self.refresh_windows()
 
     def refresh_windows(self) -> None:
@@ -345,14 +498,16 @@ class TelemetryState:
             return {"triggeredBy": "binding", "binding": self.last_binding}
         return {"triggeredBy": "mouse_or_os"}
 
-    def check_display_change(self, reason: str) -> None:
+    def check_display_change(self, reason: str, allow_actions: bool = True) -> None:
         monitors = list_monitors()
         workspaces = list_workspaces_detailed()
         live_names = {m["name"] for m in monitors}
         stale = tuple(sorted({w["monitorName"] for w in workspaces if w["monitorName"] not in live_names}))
+        profile, main_width = get_display_profile()
         sig = (
             tuple((m["id"], m["name"], m["isMain"]) for m in monitors),
             stale,
+            profile,
         )
         if sig != self.last_monitor_sig:
             self.last_monitor_sig = sig
@@ -360,6 +515,8 @@ class TelemetryState:
                 {
                     "_event": "display-snapshot",
                     "reason": reason,
+                    "profile": profile,
+                    "mainWidth": main_width,
                     "monitorCount": len(monitors),
                     "monitors": monitors,
                     "workspaces": [
@@ -370,19 +527,42 @@ class TelemetryState:
                 }
             )
 
+        # Auto-switch Workspace 3 layout between Desk (tiles) and Laptop (accordion)
+        if allow_actions and profile != self.last_profile:
+            prev_profile = self.last_profile
+            self.last_profile = profile
+            if prev_profile is not None or profile == "laptop":
+                apply_display_profile(profile, main_width)
+
+        # Auto-heal AeroSpace #2405 stale monitor geometry cache by restarting server
+        # (v0.23.0-Beta persists the full window tree across quit-server + relaunch).
+        now = time.monotonic()
+        if (
+            allow_actions
+            and stale
+            and (now - self.last_stale_heal_ts) >= STALE_MONITOR_HEAL_COOLDOWN_SEC
+        ):
+            self.last_stale_heal_ts = now
+            log_event({"_event": "stale-monitor-heal", "staleMonitors": list(stale)})
+            run_aero("quit-server")
+            time.sleep(0.8)
+            subprocess.Popen(["/usr/bin/open", "-a", "AeroSpace"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
 
 def watch_events() -> None:
     if not acquire_watch_pid():
         return
 
     current_proc: subprocess.Popen | None = None
+    ffm_proc: subprocess.Popen | None = None
 
     def handle_term(_signum, _frame):
-        if current_proc is not None and current_proc.poll() is None:
-            try:
-                current_proc.terminate()
-            except OSError:
-                pass
+        for p in (current_proc, ffm_proc):
+            if p is not None and p.poll() is None:
+                try:
+                    p.terminate()
+                except OSError:
+                    pass
         try:
             if PID_PATH.exists() and PID_PATH.read_text().strip() == str(os.getpid()):
                 PID_PATH.unlink()
@@ -393,9 +573,16 @@ def watch_events() -> None:
     signal.signal(signal.SIGTERM, handle_term)
     signal.signal(signal.SIGINT, handle_term)
 
+    if ensure_ffm_binary():
+        ffm_proc = subprocess.Popen(
+            [str(FFM_BIN)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
     state = TelemetryState()
-    log_event({"_event": "watcher-started", "pid": os.getpid()})
-    state.check_display_change("startup")
+    log_event({"_event": "watcher-started", "pid": os.getpid(), "ffmEnabled": ffm_proc is not None})
+    state.check_display_change("startup", allow_actions=True)
     last_heal = 0.0
     last_display_check = time.monotonic()
 
@@ -430,6 +617,7 @@ def watch_events() -> None:
 
             if ev_type == "window-detected":
                 wid = str(ev.get("windowId", ""))
+                is_new = bool(wid) and (wid not in state.windows)
                 if wid:
                     state.windows[wid] = {
                         "appBundleId": ev.get("appBundleId", ""),
@@ -438,6 +626,9 @@ def watch_events() -> None:
                         "initialWorkspace": ws,
                     }
                 log_event(ev)
+                if is_new and (now - state.started_at) >= STARTUP_GRACE_SEC:
+                    maybe_fractal_join(wid)
+                    state.refresh_windows()
             elif ev_type == "focus-changed":
                 wid = str(ev.get("windowId", "")) if ev.get("windowId") is not None else ""
                 attr = state.attribution(now)
@@ -487,14 +678,12 @@ def watch_events() -> None:
             else:
                 log_event(ev)
 
-            # Check for display hot-plug or stale monitor caches (debounced to 2s)
             if ev_type in ("focused-monitor-changed", "focused-workspace-changed") and (
                 now - last_display_check
             ) >= 2.0:
-                state.check_display_change(ev_type)
+                state.check_display_change(ev_type, allow_actions=True)
                 last_display_check = time.monotonic()
 
-            # Trigger heal immediately if a stray workspace is seen, or check on monitor/workspace/window events
             if STRAY_WS_RE.match(ws) or (
                 ev_type in ("focused-monitor-changed", "focused-workspace-changed", "window-detected")
                 and (now - last_heal) >= 1.5
@@ -502,7 +691,7 @@ def watch_events() -> None:
                 if heal_monitors_and_stray_workspaces(trigger=ev_type):
                     last_heal = time.monotonic()
                     state.refresh_windows()
-                    state.check_display_change("post-heal")
+                    state.check_display_change("post-heal", allow_actions=False)
 
         proc.wait()
         log_event({"_event": "watcher-reconnecting", "returncode": proc.returncode})
@@ -544,7 +733,7 @@ def iter_log_events(days: int | None = None):
             continue
 
 
-def print_stats(days: int | None = None) -> None:
+def print_stats(days: int | None = None, suggest: bool = False) -> None:
     events = list(iter_log_events(days=days))
     if not events:
         print("No AeroSpace telemetry events found.")
@@ -559,6 +748,8 @@ def print_stats(days: int | None = None) -> None:
     bindings = Counter()
     overrides = Counter()
     stale_snapshots = 0
+    stale_heals = 0
+    fractal_joins = 0
     heals = 0
     bounces = 0
     rapid_bounces = 0
@@ -589,7 +780,6 @@ def print_stats(days: int | None = None) -> None:
             if ev.get("appName"):
                 app_focuses[ev["appName"]] += 1
             if ev.get("prevAppName") and isinstance(ev.get("prevDwellSec"), (int, float)):
-                # Cap individual idle segments at 30m so overnight sleep doesn't skew dwell stats
                 app_dwell[ev["prevAppName"]] += min(float(ev["prevDwellSec"]), 1800.0)
         elif et == "binding-triggered":
             bindings[ev.get("binding", "")] += 1
@@ -597,14 +787,18 @@ def print_stats(days: int | None = None) -> None:
             overrides[(ev.get("appName", "?"), ev.get("fromWorkspace", "?"), ev.get("toWorkspace", "?"))] += 1
         elif et == "display-snapshot" and ev.get("staleMonitors"):
             stale_snapshots += 1
+        elif et == "stale-monitor-heal":
+            stale_heals += 1
+        elif et == "fractal-join":
+            fractal_joins += 1
         elif et == "auto-heal":
             heals += 1
 
     print(f"Events: {len(events)} ({events[0].get('ts')} -> {events[-1].get('ts')})")
     print("Event types:", dict(ev_counts.most_common()))
+    total_tr = sum(ws_transitions.values())
     if ws_visits:
         print("Workspace visits:", dict(ws_visits.most_common()))
-        total_tr = sum(ws_transitions.values())
         print(
             f"Back-and-forth bounces: {bounces}/{total_tr} ({bounces * 100 / max(total_tr, 1):.1f}%), "
             f"rapid (<5s): {rapid_bounces}"
@@ -623,23 +817,67 @@ def print_stats(days: int | None = None) -> None:
         )
     if overrides:
         print("Manual workspace overrides:", [(f"{a}: {f}->{t}", n) for (a, f, t), n in overrides.most_common(8)])
-    print(f"Auto-heals: {heals} | Stale-monitor snapshots: {stale_snapshots}")
+    print(
+        f"Auto-heals: {heals} | Stale-monitor snapshots: {stale_snapshots} (heals: {stale_heals}) | "
+        f"Fractal joins: {fractal_joins}"
+    )
+
+    if suggest:
+        print("\n=== Config-Drift & Ergonomics Suggestions ===")
+        suggestions = []
+        for (app, f_ws, t_ws), count in overrides.most_common():
+            if count >= 3:
+                suggestions.append(
+                    f"- Route '{app}' to workspace {t_ws} instead of {f_ws} (manually overridden {count}x)."
+                )
+        if total_tr >= 20:
+            pair_totals = Counter()
+            for (a, b), n in ws_transitions.items():
+                pair_totals[tuple(sorted((str(a), str(b))))] += n
+            for (a, b), n in pair_totals.most_common(2):
+                pct = n * 100.0 / total_tr
+                if pct >= 25.0:
+                    suggestions.append(
+                        f"- Primary loop is ws {a} <-> ws {b} ({n} transitions, {pct:.0f}% of total): "
+                        f"keep both on separate monitors and visible by default."
+                    )
+        mouse_sw = triggers.get("mouse_or_os", 0)
+        bind_sw = triggers.get("binding", 0)
+        if mouse_sw + bind_sw >= 20 and mouse_sw > bind_sw * 3:
+            suggestions.append(
+                f"- {mouse_sw}/{mouse_sw + bind_sw} switches were mouse/OS-driven vs {bind_sw} keybindings: "
+                "ensure aerospace-ffm is active or simplify unused shortcuts."
+            )
+        if stale_snapshots > 0:
+            suggestions.append(
+                f"- Detected {stale_snapshots} stale-monitor snapshot(s) (AeroSpace #2405); "
+                f"self-healed {stale_heals}x."
+            )
+        if not suggestions:
+            print("- No config drift detected yet. Keep collecting telemetry and re-run with --suggest.")
+        else:
+            for s in suggestions:
+                print(s)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="AeroSpace helper")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("watch", help="Subscribe to AeroSpace events, log enriched telemetry, and auto-heal")
+    sub.add_parser("watch", help="Subscribe to AeroSpace events, log enriched telemetry, launch FFM, and auto-heal")
     sub.add_parser("heal", help="Rescue windows on stray workspaces (7-9, A-Z) and restore monitor mapping")
     sub.add_parser("snapshot", help="Capture a display and workspace snapshot to the telemetry log")
 
     stats_p = sub.add_parser("stats", help="Print usage and health telemetry summary")
     stats_p.add_argument("--days", type=int, default=None, help="Limit stats to last N days")
+    stats_p.add_argument("--suggest", action="store_true", help="Print config-drift and ergonomics recommendations")
 
     ws3_p = sub.add_parser("layout-ws3", help="Keep iTerm2 on right (100-col) and optional bundle on left on Workspace 3")
     ws3_p.add_argument("--left-bundle", default=None, help="Bundle ID to force to the left on Workspace 3")
     ws3_p.add_argument("--delay", type=float, default=0.2, help="Delay before layout pass (seconds)")
+
+    reb_p = sub.add_parser("rebalance", help="Smart rebalance (layout-ws3 on ws 3, balance-sizes elsewhere)")
+    reb_p.add_argument("--left-bundle", default=None, help="Bundle ID to force to the left on Workspace 3")
 
     args = parser.parse_args()
     if args.cmd == "watch":
@@ -649,9 +887,11 @@ def main() -> None:
     elif args.cmd == "snapshot":
         print(json.dumps(capture_display_snapshot("manual"), indent=2))
     elif args.cmd == "stats":
-        print_stats(days=args.days)
+        print_stats(days=args.days, suggest=args.suggest)
     elif args.cmd == "layout-ws3":
         layout_ws3(left_bundle=args.left_bundle, delay=args.delay)
+    elif args.cmd == "rebalance":
+        rebalance_current_workspace(left_bundle=args.left_bundle)
 
 
 if __name__ == "__main__":
