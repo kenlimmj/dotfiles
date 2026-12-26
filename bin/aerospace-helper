@@ -21,11 +21,12 @@ FFM_BIN = Path.home() / ".local" / "bin" / "aerospace-ffm"
 FFM_SRC = Path.home() / "dotfiles" / "bin" / "aerospace-ffm.swift"
 STATE_DIR = Path.home() / ".local" / "state" / "aerospace"
 LOG_PATH = STATE_DIR / "events.jsonl"
+TUNING_PATH = STATE_DIR / "tuning.json"
 LEGACY_LOG_PATH = Path.home() / "Library" / "Logs" / "aerospace-events.jsonl"
 PID_PATH = Path("/tmp/aerospace-helper-watch.pid")
 LOCK_PATH = Path("/tmp/aerospace-helper-watch.lock")
-MAX_LOG_BYTES = 10 * 1024 * 1024  # 10 MB per file
-MAX_ARCHIVES = 6  # keep events.jsonl.1.gz .. events.jsonl.6.gz
+MAX_LOG_BYTES = 25 * 1024 * 1024  # 25 MB safety rollover within a month
+RETENTION_DAYS = 185  # ~6 months of rolling telemetry history
 STRAY_WS_RE = re.compile(r"^([7-9]|[A-Z])$")
 ITERM_BUNDLE_ID = "com.googlecode.iterm2"
 ITERM_WIDTH_PT = "915"  # ~100 columns in macOS points
@@ -67,19 +68,51 @@ def ensure_log_path() -> None:
             pass
 
 
+def load_tuning() -> dict:
+    try:
+        if TUNING_PATH.exists():
+            return json.loads(TUNING_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {}
+
+
+def prune_old_archives() -> None:
+    cutoff = time.time() - (RETENTION_DAYS * 86400)
+    try:
+        for p in STATE_DIR.glob("events-*.jsonl*.gz"):
+            if p.stat().st_mtime < cutoff:
+                p.unlink()
+        # Clean up any legacy numbered archives older than retention
+        for p in STATE_DIR.glob("events.jsonl.*.gz"):
+            if p.stat().st_mtime < cutoff:
+                p.unlink()
+    except OSError:
+        pass
+
+
 def rotate_log_if_needed() -> None:
     try:
-        if not LOG_PATH.exists() or LOG_PATH.stat().st_size < MAX_LOG_BYTES:
+        if not LOG_PATH.exists():
             return
-        for idx in range(MAX_ARCHIVES, 1, -1):
-            src = STATE_DIR / f"events.jsonl.{idx - 1}.gz"
-            dst = STATE_DIR / f"events.jsonl.{idx}.gz"
-            if src.exists():
-                src.replace(dst)
-        archive_1 = STATE_DIR / "events.jsonl.1.gz"
-        with LOG_PATH.open("rb") as f_in, gzip.open(archive_1, "wb") as f_out:
+        st = LOG_PATH.stat()
+        now_dt = datetime.datetime.now().astimezone()
+        mtime_dt = datetime.datetime.fromtimestamp(st.st_mtime).astimezone()
+        month_changed = (mtime_dt.year, mtime_dt.month) != (now_dt.year, now_dt.month)
+        too_big = st.st_size >= MAX_LOG_BYTES
+        if not month_changed and not too_big:
+            return
+
+        ym = mtime_dt.strftime("%Y-%m")
+        archive = STATE_DIR / f"events-{ym}.jsonl.gz"
+        seq = 1
+        while archive.exists():
+            seq += 1
+            archive = STATE_DIR / f"events-{ym}.{seq}.jsonl.gz"
+        with LOG_PATH.open("rb") as f_in, gzip.open(archive, "wb") as f_out:
             shutil.copyfileobj(f_in, f_out)
         LOG_PATH.unlink()
+        prune_old_archives()
     except OSError:
         pass
 
@@ -574,8 +607,12 @@ def watch_events() -> None:
     signal.signal(signal.SIGINT, handle_term)
 
     if ensure_ffm_binary():
+        tuning = load_tuning()
+        ffm_args = [str(FFM_BIN)]
+        if isinstance(tuning.get("ffmEntryMs"), int) and tuning["ffmEntryMs"] >= 0:
+            ffm_args += ["--entry-ms", str(tuning["ffmEntryMs"])]
         ffm_proc = subprocess.Popen(
-            [str(FFM_BIN)],
+            ffm_args,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -702,11 +739,11 @@ def iter_log_events(days: int | None = None):
     cutoff = None
     if days is not None:
         cutoff = datetime.datetime.now().astimezone() - datetime.timedelta(days=days)
-    files: list[Path] = []
-    for idx in range(MAX_ARCHIVES, 0, -1):
-        p = STATE_DIR / f"events.jsonl.{idx}.gz"
-        if p.exists():
-            files.append(p)
+    archive_files = sorted(
+        list(STATE_DIR.glob("events-*.jsonl*.gz")) + list(STATE_DIR.glob("events.jsonl.*.gz")),
+        key=lambda p: p.stat().st_mtime if p.exists() else 0,
+    )
+    files: list[Path] = list(archive_files)
     if LOG_PATH.exists():
         files.append(LOG_PATH)
 
@@ -904,6 +941,169 @@ def print_stats(days: int | None = None, suggest: bool = False) -> None:
                 print(s)
 
 
+def percentiles(vals: list[float | int]) -> dict:
+    if not vals:
+        return {}
+    s = sorted(vals)
+    n = len(s)
+    def pct(p: float):
+        idx = min(n - 1, max(0, int(round((p / 100.0) * (n - 1)))))
+        return s[idx]
+    return {"count": n, "p10": pct(10), "p25": pct(25), "p50": pct(50), "p75": pct(75), "p90": pct(90), "p95": pct(95)}
+
+
+def summarize_window(events: list[dict]) -> dict:
+    if not events:
+        return {"eventCount": 0}
+    ev_counts = Counter()
+    ws_visits = Counter()
+    ws_transitions = Counter()
+    ws_weekday = Counter()
+    ws_weekend = Counter()
+    app_dwell = Counter()
+    app_focuses = Counter()
+    app_ws_dist = Counter()
+    triggers = Counter()
+    bindings = Counter()
+    overrides = Counter()
+    popup_reasons = Counter()
+    display_profiles = Counter()
+    stale_monitors = Counter()
+    ffm_entry_ms: list[int] = []
+    ffm_ipc_ms: list[int] = []
+    ffm_passthrough_ms: list[int] = []
+    ffm_quick_exit_ms: list[int] = []
+    bounces = 0
+    rapid_bounces = 0
+    mon_switches = 0
+    prev_mon = None
+    prev_ws_ev = None
+    active_days: set[str] = set()
+
+    for ev in events:
+        et = ev.get("_event", "unknown")
+        ev_counts[et] += 1
+        ts_str = ev.get("ts", "")
+        dt_obj = None
+        if ts_str:
+            try:
+                dt_obj = datetime.datetime.fromisoformat(ts_str)
+                active_days.add(dt_obj.date().isoformat())
+            except Exception:
+                pass
+
+        if et == "focused-workspace-changed":
+            pw, w = ev.get("prevWorkspace"), ev.get("workspace")
+            ws_visits[w] += 1
+            ws_transitions[f"{pw}->{w}"] += 1
+            if dt_obj:
+                (ws_weekend if dt_obj.weekday() >= 5 else ws_weekday)[w] += 1
+            if "triggeredBy" in ev:
+                triggers[ev["triggeredBy"]] += 1
+            if prev_ws_ev and prev_ws_ev[2] == pw and prev_ws_ev[1] == w:
+                bounces += 1
+                if dt_obj and prev_ws_ev[0] and (dt_obj - prev_ws_ev[0]).total_seconds() < 5.0:
+                    rapid_bounces += 1
+            prev_ws_ev = (dt_obj, pw, w)
+        elif et == "focused-monitor-changed":
+            m = ev.get("monitorId")
+            if prev_mon is not None and m != prev_mon:
+                mon_switches += 1
+            prev_mon = m
+        elif et == "focus-changed":
+            if ev.get("appName"):
+                app_focuses[ev["appName"]] += 1
+                if ev.get("workspace"):
+                    app_ws_dist[f"{ev['appName']}@ws{ev['workspace']}"] += 1
+            if ev.get("prevAppName") and isinstance(ev.get("prevDwellSec"), (int, float)):
+                app_dwell[ev["prevAppName"]] += min(float(ev["prevDwellSec"]), 1800.0)
+        elif et == "binding-triggered":
+            bindings[ev.get("binding", "")] += 1
+        elif et == "workspace-override":
+            overrides[f"{ev.get('appName','?')}: ws{ev.get('fromWorkspace','?')}->ws{ev.get('toWorkspace','?')}"] += 1
+        elif et == "display-snapshot":
+            if ev.get("profile"):
+                display_profiles[ev["profile"]] += 1
+            for sm in ev.get("staleMonitors") or []:
+                stale_monitors[sm] += 1
+        elif et == "ffm-focus":
+            if isinstance(ev.get("actualEntryMs"), int):
+                ffm_entry_ms.append(ev["actualEntryMs"])
+            if isinstance(ev.get("ipcMs"), int):
+                ffm_ipc_ms.append(ev["ipcMs"])
+        elif et == "ffm-passthrough" and isinstance(ev.get("stayedMs"), int):
+            ffm_passthrough_ms.append(ev["stayedMs"])
+        elif et == "ffm-quick-exit" and isinstance(ev.get("exitMs"), int):
+            ffm_quick_exit_ms.append(ev["exitMs"])
+        elif et == "ffm-popup-guard":
+            popup_reasons[ev.get("reason", "unknown")] += 1
+
+    total_tr = sum(ws_transitions.values())
+    return {
+        "eventCount": len(events),
+        "activeDays": len(active_days),
+        "range": [events[0].get("ts"), events[-1].get("ts")],
+        "eventTypes": dict(ev_counts.most_common()),
+        "workspaceVisits": dict(ws_visits.most_common()),
+        "weekdayVsWeekendWs": {
+            "weekday": dict(ws_weekday.most_common()),
+            "weekend": dict(ws_weekend.most_common()),
+        },
+        "topTransitions": dict(ws_transitions.most_common(15)),
+        "bounces": {
+            "count": bounces,
+            "totalTransitions": total_tr,
+            "pct": round(bounces * 100.0 / max(total_tr, 1), 1),
+            "rapidUnder5s": rapid_bounces,
+        },
+        "monitorSwitches": mon_switches,
+        "switchAttribution": dict(triggers.most_common()),
+        "topBindings": dict(bindings.most_common(15)),
+        "topAppsFocuses": dict(app_focuses.most_common(15)),
+        "topAppsActiveMin": {k: round(v / 60.0, 1) for k, v in app_dwell.most_common(15)},
+        "appWorkspaceDistribution": dict(app_ws_dist.most_common(20)),
+        "manualWorkspaceOverrides": dict(overrides.most_common(15)),
+        "displayProfiles": dict(display_profiles.most_common()),
+        "staleMonitors": dict(stale_monitors.most_common()),
+        "ffm": {
+            "focusEntryMs": percentiles(ffm_entry_ms),
+            "focusIpcMs": percentiles(ffm_ipc_ms),
+            "passthroughBlockedMs": percentiles(ffm_passthrough_ms),
+            "quickExitOvershootMs": percentiles(ffm_quick_exit_ms),
+            "quickExitPct": round(len(ffm_quick_exit_ms) * 100.0 / max(len(ffm_entry_ms), 1), 1)
+            if ffm_entry_ms
+            else 0.0,
+            "popupGuards": dict(popup_reasons.most_common(15)),
+        },
+    }
+
+
+def print_report(windows: list[int]) -> None:
+    max_days = max(windows) if windows else RETENTION_DAYS
+    all_events = list(iter_log_events(days=max_days))
+    now = datetime.datetime.now().astimezone()
+    parsed: list[tuple[datetime.datetime | None, dict]] = []
+    for ev in all_events:
+        try:
+            dt = datetime.datetime.fromisoformat(ev["ts"])
+        except Exception:
+            dt = None
+        parsed.append((dt, ev))
+
+    out = {
+        "generatedAt": now.isoformat(timespec="seconds"),
+        "retentionDays": RETENTION_DAYS,
+        "tuning": load_tuning(),
+        "archives": [p.name for p in sorted(STATE_DIR.glob("events*.gz"))],
+        "windows": {},
+    }
+    for d in windows:
+        cutoff = now - datetime.timedelta(days=d)
+        subset = [ev for dt, ev in parsed if dt is not None and dt >= cutoff]
+        out["windows"][f"{d}d"] = summarize_window(subset)
+    print(json.dumps(out, indent=2))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="AeroSpace helper")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -915,6 +1115,9 @@ def main() -> None:
     stats_p = sub.add_parser("stats", help="Print usage and health telemetry summary")
     stats_p.add_argument("--days", type=int, default=None, help="Limit stats to last N days")
     stats_p.add_argument("--suggest", action="store_true", help="Print config-drift and ergonomics recommendations")
+
+    rep_p = sub.add_parser("report", help="Emit structured multi-window JSON telemetry packet for model review")
+    rep_p.add_argument("--windows", default="7,30,90,180", help="Comma-separated day windows (default: 7,30,90,180)")
 
     ws3_p = sub.add_parser("layout-ws3", help="Keep iTerm2 on right (100-col) and optional bundle on left on Workspace 3")
     ws3_p.add_argument("--left-bundle", default=None, help="Bundle ID to force to the left on Workspace 3")
@@ -932,6 +1135,9 @@ def main() -> None:
         print(json.dumps(capture_display_snapshot("manual"), indent=2))
     elif args.cmd == "stats":
         print_stats(days=args.days, suggest=args.suggest)
+    elif args.cmd == "report":
+        wins = [int(x.strip()) for x in args.windows.split(",") if x.strip().isdigit()]
+        print_report(wins or [7, 30, 90, 180])
     elif args.cmd == "layout-ws3":
         layout_ws3(left_bundle=args.left_bundle, delay=args.delay)
     elif args.cmd == "rebalance":
