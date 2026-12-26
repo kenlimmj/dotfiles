@@ -753,6 +753,13 @@ def print_stats(days: int | None = None, suggest: bool = False) -> None:
     heals = 0
     bounces = 0
     rapid_bounces = 0
+    ffm_focuses = 0
+    ffm_passthroughs = 0
+    ffm_quick_exits = 0
+    ffm_popup_guards = 0
+    ffm_entry_ms_samples: list[int] = []
+    ffm_ipc_ms_samples: list[int] = []
+    ffm_entry_delay_ms: int | None = None
     prev_ws_ev = None
 
     for ev in events:
@@ -793,6 +800,22 @@ def print_stats(days: int | None = None, suggest: bool = False) -> None:
             fractal_joins += 1
         elif et == "auto-heal":
             heals += 1
+        elif et == "ffm-started" and isinstance(ev.get("entryDelayMs"), int):
+            ffm_entry_delay_ms = ev["entryDelayMs"]
+        elif et == "ffm-focus":
+            ffm_focuses += 1
+            if isinstance(ev.get("entryDelayMs"), int):
+                ffm_entry_delay_ms = ev["entryDelayMs"]
+            if isinstance(ev.get("actualEntryMs"), int):
+                ffm_entry_ms_samples.append(ev["actualEntryMs"])
+            if isinstance(ev.get("ipcMs"), int):
+                ffm_ipc_ms_samples.append(ev["ipcMs"])
+        elif et == "ffm-passthrough":
+            ffm_passthroughs += 1
+        elif et == "ffm-quick-exit":
+            ffm_quick_exits += 1
+        elif et == "ffm-popup-guard":
+            ffm_popup_guards += 1
 
     print(f"Events: {len(events)} ({events[0].get('ts')} -> {events[-1].get('ts')})")
     print("Event types:", dict(ev_counts.most_common()))
@@ -821,6 +844,15 @@ def print_stats(days: int | None = None, suggest: bool = False) -> None:
         f"Auto-heals: {heals} | Stale-monitor snapshots: {stale_snapshots} (heals: {stale_heals}) | "
         f"Fractal joins: {fractal_joins}"
     )
+    if ffm_focuses or ffm_passthroughs or ffm_popup_guards or ffm_entry_delay_ms is not None:
+        med_entry = sorted(ffm_entry_ms_samples)[len(ffm_entry_ms_samples) // 2] if ffm_entry_ms_samples else 0
+        med_ipc = sorted(ffm_ipc_ms_samples)[len(ffm_ipc_ms_samples) // 2] if ffm_ipc_ms_samples else 0
+        qe_pct = (ffm_quick_exits * 100.0 / ffm_focuses) if ffm_focuses else 0.0
+        print(
+            f"FFM (entry={ffm_entry_delay_ms}ms): focuses={ffm_focuses}, passthroughs_blocked={ffm_passthroughs}, "
+            f"quick_exits(<300ms)={ffm_quick_exits} ({qe_pct:.1f}%), popup_guards={ffm_popup_guards}, "
+            f"median_entry={med_entry}ms, median_ipc={med_ipc}ms"
+        )
 
     if suggest:
         print("\n=== Config-Drift & Ergonomics Suggestions ===")
@@ -829,6 +861,18 @@ def print_stats(days: int | None = None, suggest: bool = False) -> None:
             if count >= 3:
                 suggestions.append(
                     f"- Route '{app}' to workspace {t_ws} instead of {f_ws} (manually overridden {count}x)."
+                )
+        if ffm_focuses >= 20 and ffm_entry_delay_ms is not None:
+            qe_rate = ffm_quick_exits / ffm_focuses
+            if qe_rate > 0.12:
+                suggestions.append(
+                    f"- FFM quick-exit overshoot is {qe_rate * 100:.0f}% ({ffm_quick_exits}/{ffm_focuses}) at "
+                    f"{ffm_entry_delay_ms}ms: consider raising --entry-ms to {ffm_entry_delay_ms + 30}ms."
+                )
+            elif qe_rate < 0.03 and ffm_entry_delay_ms > 0:
+                suggestions.append(
+                    f"- FFM quick-exit overshoot is only {qe_rate * 100:.1f}% ({ffm_quick_exits}/{ffm_focuses}) at "
+                    f"{ffm_entry_delay_ms}ms: safe to lower --entry-ms (e.g. {max(0, ffm_entry_delay_ms - 20)}ms) for snappier feel."
                 )
         if total_tr >= 20:
             pair_totals = Counter()
