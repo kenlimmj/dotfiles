@@ -1,28 +1,34 @@
 #!/usr/bin/env python3
-"""AeroSpace helper: event logger, stray-workspace monitor auto-healer, and Workspace 3 layout manager."""
+"""AeroSpace helper: enriched telemetry logger, stray-workspace auto-healer, Workspace 3 layout, and stats."""
 
 import argparse
+from collections import Counter
 import datetime
 import fcntl
+import gzip
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import signal
 import subprocess
 import sys
 import time
-from pathlib import Path
 
 AEROSPACE_BIN = shutil.which("aerospace") or "/opt/homebrew/bin/aerospace"
-LOG_PATH = Path.home() / "Library" / "Logs" / "aerospace-events.jsonl"
+STATE_DIR = Path.home() / ".local" / "state" / "aerospace"
+LOG_PATH = STATE_DIR / "events.jsonl"
+LEGACY_LOG_PATH = Path.home() / "Library" / "Logs" / "aerospace-events.jsonl"
 PID_PATH = Path("/tmp/aerospace-helper-watch.pid")
 LOCK_PATH = Path("/tmp/aerospace-helper-watch.lock")
-_LOCK_FH = None
-MAX_LOG_BYTES = 5 * 1024 * 1024  # 5 MB
+MAX_LOG_BYTES = 10 * 1024 * 1024  # 10 MB per file
+MAX_ARCHIVES = 6  # keep events.jsonl.1.gz .. events.jsonl.6.gz
 STRAY_WS_RE = re.compile(r"^([7-9]|[A-Z])$")
 ITERM_BUNDLE_ID = "com.googlecode.iterm2"
 ITERM_WIDTH_PT = "915"  # ~100 columns in macOS points
+BINDING_ATTRIBUTION_WINDOW_SEC = 0.5
+_LOCK_FH = None
 
 
 def run_aero(*args: str, check: bool = False) -> subprocess.CompletedProcess:
@@ -34,20 +40,49 @@ def run_aero(*args: str, check: bool = False) -> subprocess.CompletedProcess:
     )
 
 
+def ensure_log_path() -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    # One-time migration from legacy ~/Library/Logs/aerospace-events.jsonl
+    if LEGACY_LOG_PATH.exists() and not LEGACY_LOG_PATH.is_symlink():
+        try:
+            if not LOG_PATH.exists():
+                shutil.move(str(LEGACY_LOG_PATH), str(LOG_PATH))
+            else:
+                with LEGACY_LOG_PATH.open("r", encoding="utf-8") as src, LOG_PATH.open(
+                    "a", encoding="utf-8"
+                ) as dst:
+                    shutil.copyfileobj(src, dst)
+                LEGACY_LOG_PATH.unlink()
+        except OSError:
+            pass
+    if not LEGACY_LOG_PATH.exists() and not LEGACY_LOG_PATH.is_symlink():
+        try:
+            LEGACY_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            LEGACY_LOG_PATH.symlink_to(LOG_PATH)
+        except OSError:
+            pass
+
+
 def rotate_log_if_needed() -> None:
     try:
-        if LOG_PATH.exists() and LOG_PATH.stat().st_size >= MAX_LOG_BYTES:
-            rotated = LOG_PATH.with_suffix(".jsonl.1")
-            if rotated.exists():
-                rotated.unlink()
-            LOG_PATH.rename(rotated)
+        if not LOG_PATH.exists() or LOG_PATH.stat().st_size < MAX_LOG_BYTES:
+            return
+        for idx in range(MAX_ARCHIVES, 1, -1):
+            src = STATE_DIR / f"events.jsonl.{idx - 1}.gz"
+            dst = STATE_DIR / f"events.jsonl.{idx}.gz"
+            if src.exists():
+                src.replace(dst)
+        archive_1 = STATE_DIR / "events.jsonl.1.gz"
+        with LOG_PATH.open("rb") as f_in, gzip.open(archive_1, "wb") as f_out:
+            shutil.copyfileobj(f_in, f_out)
+        LOG_PATH.unlink()
     except OSError:
         pass
 
 
 def log_event(record: dict) -> None:
     try:
-        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        ensure_log_path()
         rotate_log_if_needed()
         payload = {
             "ts": datetime.datetime.now().astimezone().isoformat(timespec="milliseconds"),
@@ -57,6 +92,54 @@ def log_event(record: dict) -> None:
             fh.write(json.dumps(payload, separators=(",", ":")) + "\n")
     except OSError:
         pass
+
+
+def list_monitors() -> list[dict]:
+    res = run_aero(
+        "list-monitors",
+        "--format",
+        "%{monitor-id}\t%{monitor-name}\t%{monitor-is-main}",
+    )
+    if res.returncode != 0:
+        return []
+    monitors = []
+    for line in res.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 3:
+            monitors.append(
+                {
+                    "id": parts[0].strip(),
+                    "name": parts[1].strip(),
+                    "isMain": parts[2].strip() == "true",
+                }
+            )
+    return monitors
+
+
+def list_workspaces_detailed() -> list[dict]:
+    res = run_aero(
+        "list-workspaces",
+        "--monitor",
+        "all",
+        "--format",
+        "%{workspace}\t%{monitor-id}\t%{monitor-name}\t%{workspace-is-visible}\t%{workspace-is-focused}",
+    )
+    if res.returncode != 0:
+        return []
+    rows = []
+    for line in res.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 5:
+            rows.append(
+                {
+                    "workspace": parts[0].strip(),
+                    "monitorId": parts[1].strip(),
+                    "monitorName": parts[2].strip(),
+                    "visible": parts[3].strip() == "true",
+                    "focused": parts[4].strip() == "true",
+                }
+            )
+    return rows
 
 
 def list_workspaces() -> list[str]:
@@ -101,6 +184,30 @@ def monitor_count() -> int:
         return 1
 
 
+def capture_display_snapshot(reason: str) -> dict:
+    monitors = list_monitors()
+    workspaces = list_workspaces_detailed()
+    live_names = {m["name"] for m in monitors}
+    stale = sorted({w["monitorName"] for w in workspaces if w["monitorName"] not in live_names})
+    snapshot = {
+        "_event": "display-snapshot",
+        "reason": reason,
+        "monitorCount": len(monitors),
+        "monitors": monitors,
+        "workspaces": [
+            {
+                "ws": w["workspace"],
+                "mon": w["monitorName"],
+                "vis": w["visible"],
+            }
+            for w in workspaces
+        ],
+        "staleMonitors": stale,
+    }
+    log_event(snapshot)
+    return snapshot
+
+
 def heal_monitors_and_stray_workspaces(trigger: str = "manual") -> bool:
     workspaces = list_workspaces()
     stray = [ws for ws in workspaces if STRAY_WS_RE.match(ws)]
@@ -111,9 +218,7 @@ def heal_monitors_and_stray_workspaces(trigger: str = "manual") -> bool:
     for ws in stray:
         for win in list_windows(workspace=ws):
             wid = win["id"]
-            # First try app-specific on-window-detected routing rules.
             run_aero("run-callback", "--window-id", wid, "on-window-detected")
-            # Check if the window is still on a stray workspace; if so, move it to workspace 2.
             remaining = [w for w in list_windows(workspace=ws) if w["id"] == wid]
             if remaining:
                 run_aero("move-node-to-workspace", "--window-id", wid, "2")
@@ -123,6 +228,7 @@ def heal_monitors_and_stray_workspaces(trigger: str = "manual") -> bool:
             rescued.append(
                 {
                     "windowId": wid,
+                    "appBundleId": win["bundleId"],
                     "appName": win["appName"],
                     "from": ws,
                     "to": target_ws,
@@ -207,11 +313,76 @@ def acquire_watch_pid() -> bool:
     return True
 
 
+class TelemetryState:
+    def __init__(self) -> None:
+        self.windows: dict[str, dict] = {}
+        self.last_focus_ts: float | None = None
+        self.last_focus_wid: str | None = None
+        self.last_focus_ws: str | None = None
+        self.last_focus_app: str | None = None
+        self.last_binding_ts: float = 0.0
+        self.last_binding: str | None = None
+        self.last_monitor_sig: tuple = ()
+        self.refresh_windows()
+
+    def refresh_windows(self) -> None:
+        for w in list_windows():
+            existing = self.windows.get(w["id"])
+            self.windows[w["id"]] = {
+                "appBundleId": w["bundleId"],
+                "appName": w["appName"],
+                "workspace": w["workspace"],
+                "initialWorkspace": existing["initialWorkspace"] if existing else w["workspace"],
+            }
+
+    def lookup_window(self, wid: str) -> dict | None:
+        if wid not in self.windows:
+            self.refresh_windows()
+        return self.windows.get(wid)
+
+    def attribution(self, now: float) -> dict:
+        if self.last_binding and (now - self.last_binding_ts) <= BINDING_ATTRIBUTION_WINDOW_SEC:
+            return {"triggeredBy": "binding", "binding": self.last_binding}
+        return {"triggeredBy": "mouse_or_os"}
+
+    def check_display_change(self, reason: str) -> None:
+        monitors = list_monitors()
+        workspaces = list_workspaces_detailed()
+        live_names = {m["name"] for m in monitors}
+        stale = tuple(sorted({w["monitorName"] for w in workspaces if w["monitorName"] not in live_names}))
+        sig = (
+            tuple((m["id"], m["name"], m["isMain"]) for m in monitors),
+            stale,
+        )
+        if sig != self.last_monitor_sig:
+            self.last_monitor_sig = sig
+            log_event(
+                {
+                    "_event": "display-snapshot",
+                    "reason": reason,
+                    "monitorCount": len(monitors),
+                    "monitors": monitors,
+                    "workspaces": [
+                        {"ws": w["workspace"], "mon": w["monitorName"], "vis": w["visible"]}
+                        for w in workspaces
+                    ],
+                    "staleMonitors": list(stale),
+                }
+            )
+
+
 def watch_events() -> None:
     if not acquire_watch_pid():
         return
 
+    current_proc: subprocess.Popen | None = None
+
     def handle_term(_signum, _frame):
+        if current_proc is not None and current_proc.poll() is None:
+            try:
+                current_proc.terminate()
+            except OSError:
+                pass
         try:
             if PID_PATH.exists() and PID_PATH.read_text().strip() == str(os.getpid()):
                 PID_PATH.unlink()
@@ -222,8 +393,11 @@ def watch_events() -> None:
     signal.signal(signal.SIGTERM, handle_term)
     signal.signal(signal.SIGINT, handle_term)
 
+    state = TelemetryState()
     log_event({"_event": "watcher-started", "pid": os.getpid()})
+    state.check_display_change("startup")
     last_heal = 0.0
+    last_display_check = time.monotonic()
 
     while True:
         proc = subprocess.Popen(
@@ -233,6 +407,7 @@ def watch_events() -> None:
             text=True,
             bufsize=1,
         )
+        current_proc = proc
         assert proc.stdout is not None
         for raw in proc.stdout:
             line = raw.strip()
@@ -242,30 +417,225 @@ def watch_events() -> None:
                 ev = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            log_event(ev)
 
+            now = time.monotonic()
             ev_type = ev.get("_event", "")
             ws = str(ev.get("workspace", ""))
-            now = time.monotonic()
-            # Trigger heal immediately if a stray workspace is mentioned, or check on monitor/workspace switch (debounced).
+
+            if ev_type == "binding-triggered":
+                state.last_binding_ts = now
+                state.last_binding = str(ev.get("binding", ""))
+                log_event(ev)
+                continue
+
+            if ev_type == "window-detected":
+                wid = str(ev.get("windowId", ""))
+                if wid:
+                    state.windows[wid] = {
+                        "appBundleId": ev.get("appBundleId", ""),
+                        "appName": ev.get("appName", ""),
+                        "workspace": ws,
+                        "initialWorkspace": ws,
+                    }
+                log_event(ev)
+            elif ev_type == "focus-changed":
+                wid = str(ev.get("windowId", "")) if ev.get("windowId") is not None else ""
+                attr = state.attribution(now)
+                enriched = {**ev, **attr}
+
+                if wid:
+                    meta = state.lookup_window(wid)
+                    if meta:
+                        enriched["appBundleId"] = meta["appBundleId"]
+                        enriched["appName"] = meta["appName"]
+                        prev_win_ws = meta.get("workspace")
+                        if prev_win_ws and ws and prev_win_ws != ws and not STRAY_WS_RE.match(prev_win_ws):
+                            log_event(
+                                {
+                                    "_event": "workspace-override",
+                                    "windowId": ev.get("windowId"),
+                                    "appBundleId": meta["appBundleId"],
+                                    "appName": meta["appName"],
+                                    "fromWorkspace": prev_win_ws,
+                                    "toWorkspace": ws,
+                                    **attr,
+                                }
+                            )
+                        meta["workspace"] = ws
+
+                if state.last_focus_ts is not None and (
+                    wid != state.last_focus_wid or ws != state.last_focus_ws
+                ):
+                    enriched["prevDwellSec"] = round(now - state.last_focus_ts, 2)
+                    if state.last_focus_app:
+                        enriched["prevAppName"] = state.last_focus_app
+                    if state.last_focus_ws:
+                        enriched["prevWorkspace"] = state.last_focus_ws
+                    state.last_focus_ts = now
+                    state.last_focus_wid = wid
+                    state.last_focus_ws = ws
+                    state.last_focus_app = enriched.get("appName")
+                elif state.last_focus_ts is None:
+                    state.last_focus_ts = now
+                    state.last_focus_wid = wid
+                    state.last_focus_ws = ws
+                    state.last_focus_app = enriched.get("appName")
+
+                log_event(enriched)
+            elif ev_type in ("focused-workspace-changed", "focused-monitor-changed"):
+                log_event({**ev, **state.attribution(now)})
+            else:
+                log_event(ev)
+
+            # Check for display hot-plug or stale monitor caches (debounced to 2s)
+            if ev_type in ("focused-monitor-changed", "focused-workspace-changed") and (
+                now - last_display_check
+            ) >= 2.0:
+                state.check_display_change(ev_type)
+                last_display_check = time.monotonic()
+
+            # Trigger heal immediately if a stray workspace is seen, or check on monitor/workspace/window events
             if STRAY_WS_RE.match(ws) or (
                 ev_type in ("focused-monitor-changed", "focused-workspace-changed", "window-detected")
                 and (now - last_heal) >= 1.5
             ):
                 if heal_monitors_and_stray_workspaces(trigger=ev_type):
                     last_heal = time.monotonic()
+                    state.refresh_windows()
+                    state.check_display_change("post-heal")
 
         proc.wait()
         log_event({"_event": "watcher-reconnecting", "returncode": proc.returncode})
         time.sleep(2.0)
 
 
+def iter_log_events(days: int | None = None):
+    cutoff = None
+    if days is not None:
+        cutoff = datetime.datetime.now().astimezone() - datetime.timedelta(days=days)
+    files: list[Path] = []
+    for idx in range(MAX_ARCHIVES, 0, -1):
+        p = STATE_DIR / f"events.jsonl.{idx}.gz"
+        if p.exists():
+            files.append(p)
+    if LOG_PATH.exists():
+        files.append(LOG_PATH)
+
+    for path in files:
+        opener = gzip.open if path.suffix == ".gz" else open
+        try:
+            with opener(path, "rt", encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if cutoff is not None:
+                        try:
+                            if datetime.datetime.fromisoformat(ev["ts"]) < cutoff:
+                                continue
+                        except Exception:
+                            continue
+                    yield ev
+        except OSError:
+            continue
+
+
+def print_stats(days: int | None = None) -> None:
+    events = list(iter_log_events(days=days))
+    if not events:
+        print("No AeroSpace telemetry events found.")
+        return
+
+    ev_counts = Counter()
+    ws_visits = Counter()
+    ws_transitions = Counter()
+    app_dwell = Counter()
+    app_focuses = Counter()
+    triggers = Counter()
+    bindings = Counter()
+    overrides = Counter()
+    stale_snapshots = 0
+    heals = 0
+    bounces = 0
+    rapid_bounces = 0
+    prev_ws_ev = None
+
+    for ev in events:
+        et = ev.get("_event", "unknown")
+        ev_counts[et] += 1
+        if et == "focused-workspace-changed":
+            pw, w = ev.get("prevWorkspace"), ev.get("workspace")
+            ws_visits[w] += 1
+            ws_transitions[(pw, w)] += 1
+            if "triggeredBy" in ev:
+                triggers[ev["triggeredBy"]] += 1
+            if prev_ws_ev and prev_ws_ev[2] == pw and prev_ws_ev[1] == w:
+                bounces += 1
+                try:
+                    dt = (
+                        datetime.datetime.fromisoformat(ev["ts"])
+                        - datetime.datetime.fromisoformat(prev_ws_ev[0])
+                    ).total_seconds()
+                    if dt < 5.0:
+                        rapid_bounces += 1
+                except Exception:
+                    pass
+            prev_ws_ev = (ev.get("ts"), pw, w)
+        elif et == "focus-changed":
+            if ev.get("appName"):
+                app_focuses[ev["appName"]] += 1
+            if ev.get("prevAppName") and isinstance(ev.get("prevDwellSec"), (int, float)):
+                # Cap individual idle segments at 30m so overnight sleep doesn't skew dwell stats
+                app_dwell[ev["prevAppName"]] += min(float(ev["prevDwellSec"]), 1800.0)
+        elif et == "binding-triggered":
+            bindings[ev.get("binding", "")] += 1
+        elif et == "workspace-override":
+            overrides[(ev.get("appName", "?"), ev.get("fromWorkspace", "?"), ev.get("toWorkspace", "?"))] += 1
+        elif et == "display-snapshot" and ev.get("staleMonitors"):
+            stale_snapshots += 1
+        elif et == "auto-heal":
+            heals += 1
+
+    print(f"Events: {len(events)} ({events[0].get('ts')} -> {events[-1].get('ts')})")
+    print("Event types:", dict(ev_counts.most_common()))
+    if ws_visits:
+        print("Workspace visits:", dict(ws_visits.most_common()))
+        total_tr = sum(ws_transitions.values())
+        print(
+            f"Back-and-forth bounces: {bounces}/{total_tr} ({bounces * 100 / max(total_tr, 1):.1f}%), "
+            f"rapid (<5s): {rapid_bounces}"
+        )
+        print("Top transitions:", [(f"{a}->{b}", n) for (a, b), n in ws_transitions.most_common(8)])
+    if triggers:
+        print("Switch attribution:", dict(triggers.most_common()))
+    if bindings:
+        print("Top bindings:", dict(bindings.most_common(10)))
+    if app_focuses:
+        print("Top apps (focuses):", dict(app_focuses.most_common(8)))
+    if app_dwell:
+        print(
+            "Top apps (active min, capped 30m/seg):",
+            {k: round(v / 60.0, 1) for k, v in app_dwell.most_common(8)},
+        )
+    if overrides:
+        print("Manual workspace overrides:", [(f"{a}: {f}->{t}", n) for (a, f, t), n in overrides.most_common(8)])
+    print(f"Auto-heals: {heals} | Stale-monitor snapshots: {stale_snapshots}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="AeroSpace helper")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("watch", help="Subscribe to AeroSpace events, log them, and auto-heal stray workspaces")
+    sub.add_parser("watch", help="Subscribe to AeroSpace events, log enriched telemetry, and auto-heal")
     sub.add_parser("heal", help="Rescue windows on stray workspaces (7-9, A-Z) and restore monitor mapping")
+    sub.add_parser("snapshot", help="Capture a display and workspace snapshot to the telemetry log")
+
+    stats_p = sub.add_parser("stats", help="Print usage and health telemetry summary")
+    stats_p.add_argument("--days", type=int, default=None, help="Limit stats to last N days")
 
     ws3_p = sub.add_parser("layout-ws3", help="Keep iTerm2 on right (100-col) and optional bundle on left on Workspace 3")
     ws3_p.add_argument("--left-bundle", default=None, help="Bundle ID to force to the left on Workspace 3")
@@ -276,6 +646,10 @@ def main() -> None:
         watch_events()
     elif args.cmd == "heal":
         heal_monitors_and_stray_workspaces(trigger="manual")
+    elif args.cmd == "snapshot":
+        print(json.dumps(capture_display_snapshot("manual"), indent=2))
+    elif args.cmd == "stats":
+        print_stats(days=args.days)
     elif args.cmd == "layout-ws3":
         layout_ws3(left_bundle=args.left_bundle, delay=args.delay)
 
